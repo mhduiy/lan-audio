@@ -30,6 +30,8 @@ docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt ./lan-audio-c
 
 iPhone 安装证书描述文件后，在「设置 → 通用 → 关于本机 → 证书信任设置」中启用对此根证书的完全信任。Safari 应能正常加载网页并弹出麦克风授权。安卓系统的证书安装菜单因厂商而异。已有受信任域名和证书时，可在 Caddy 绑定该证书并把域名解析到 NAS，让设备直接访问。 [Apple 证书信任说明](https://support.apple.com/zh-cn/102390)
 
+通过局域网 IP 访问时，容器内的 Caddy 使用 `AUDIO_HOST` 为未发送 SNI 的浏览器选择证书。若旧配置报 `SSL_ERROR_INTERNAL_ERROR_ALERT`，请更新 `deploy/Caddyfile` 后运行 `docker compose restart caddy`。用 IP 访问时，`.env` 中的 `AUDIO_HOST` 应与访问的 NAS IP 一致，证书可继续使用同一个 `caddy_data` 卷中的根证书。
+
 ## 使用
 
 1. 点击「连接设备」显示二维码。让各设备打开同一网页，填写各自的设备名和同一个配对码。知道配对码的设备可管理同一声场中的路由和音效。

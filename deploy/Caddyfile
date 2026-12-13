@@ -2,6 +2,8 @@
 	admin off
 	auto_https disable_redirects
 	skip_install_trust
+	# IP clients omit SNI, and Docker can change the local address Caddy sees.
+	default_sni {$AUDIO_HOST}
 }
 
 https://{$AUDIO_HOST}:8443 {
