@@ -1,6 +1,7 @@
 import { Room, RoomEvent, Track, type RemoteAudioTrack } from 'livekit-client';
 import QRCode from 'qrcode';
 import { MicEffects } from './effects';
+import { PlaybackLatency } from './latency';
 import { createsFeedbackLoop, original, type ControlMessage, type Effects, type Session, type Snapshot } from './model';
 
 const app = document.querySelector<HTMLDivElement>('#app')!;
@@ -8,7 +9,11 @@ const audio = document.createElement('div');
 audio.hidden = true;
 document.body.append(audio);
 const room = new Room({ webAudioMix: true });
-const playing = new Map<string, { track: RemoteAudioTrack; element: HTMLMediaElement }>();
+const playing = new Map<string, {
+  track: RemoteAudioTrack; element: HTMLMediaElement; sourceId: string; latency: PlaybackLatency;
+}>();
+const supportsBufferTarget = typeof RTCRtpReceiver !== 'undefined' && 'jitterBufferTarget' in RTCRtpReceiver.prototype;
+let lowLatency = localStorage.getItem('audio-low-latency') === 'true';
 let state: Snapshot = { devices: [], routes: {} };
 let session: Session | undefined;
 let ws: WebSocket | undefined;
@@ -244,6 +249,35 @@ async function toggleOutput() {
   render();
 }
 
+function renderLatency() {
+  const panel = document.querySelector<HTMLElement>('#playback-latency')!;
+  panel.hidden = !output;
+  if (!output) return;
+  const rows = [];
+  for (const { sourceId, latency } of playing.values()) {
+    const source = state.devices.find(device => device.id === sourceId);
+    const { bufferMs, rttMs } = latency.reading;
+    const buffer = bufferMs === undefined ? '—' : `${Math.round(bufferMs)} ms`;
+    const rtt = rttMs === undefined ? '—' : `${Math.round(rttMs)} ms`;
+    rows.push(`<tr><th scope="row">${escape(source?.name ?? '音源')}</th><td>${buffer}</td><td>${rtt}</td></tr>`);
+  }
+  const table = document.querySelector<HTMLTableElement>('#latency-table')!;
+  table.hidden = rows.length === 0;
+  document.querySelector<HTMLElement>('#latency-empty')!.hidden = rows.length > 0;
+  setMarkup('#latency-rows', rows.join(''));
+}
+
+async function sampleLatency() {
+  if (output && document.visibilityState === 'visible') {
+    await Promise.all([...playing.values()].map(async ({ track, latency }) => {
+      try { await latency.sample(track); }
+      catch { latency.reading = {}; }
+    }));
+    renderLatency();
+  }
+  window.setTimeout(sampleLatency, 1000);
+}
+
 room.on(RoomEvent.TrackPublished, syncPlayback);
 room.on(RoomEvent.ConnectionStateChanged, () => render());
 room.on(RoomEvent.Reconnected, () => { announce(); syncPlayback(); });
@@ -263,7 +297,10 @@ room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
   const element = remote.attach();
   audio.append(element);
   remote.setVolume(value / 100);
-  playing.set(publication.trackSid, { track: remote, element });
+  const latency = new PlaybackLatency();
+  latency.applyPreference(remote, lowLatency);
+  playing.set(publication.trackSid, { track: remote, element, sourceId: participant.identity, latency });
+  renderLatency();
 });
 room.on(RoomEvent.TrackUnsubscribed, (_track, publication) => {
   const entry = playing.get(publication.trackSid);
@@ -271,6 +308,7 @@ room.on(RoomEvent.TrackUnsubscribed, (_track, publication) => {
   entry.track.detach(entry.element);
   entry.element.remove();
   playing.delete(publication.trackSid);
+  renderLatency();
 });
 room.on(RoomEvent.AudioPlaybackStatusChanged, () => {
   needsPlayback = !room.canPlaybackAudio;
@@ -307,6 +345,7 @@ function render() {
     ? destinations.length ? `发送至 ${destinations.map(device => device.name).join('、')}` : '麦克风已开 · 等待分配输出'
     : '将本机麦克风作为音源';
   document.querySelector('#output-caption')!.textContent = output ? '通过本机默认设备播放' : '播放其他设备传来的声音';
+  renderLatency();
   const rename = document.querySelector<HTMLInputElement>('#device-name')!;
   if (document.activeElement !== rename) rename.value = name;
   document.querySelector('#device-count')!.textContent = `${state.devices.length} 台在线`;
@@ -374,6 +413,13 @@ app.innerHTML = `
       <section class="card"><div class="section-heading"><h2>音频路由</h2><span id="device-count" class="muted"></span></div><h3>播放设备</h3><div id="outputs" class="chips"></div><h3>接收的音源</h3><div id="routes"></div></section>
       <section class="card"><div class="section-heading"><h2>麦克风音效</h2><button id="reset" class="text-button" type="button">恢复原声</button></div><div id="sources" class="chips"></div><div id="effects" hidden><label class="effect-label" for="pitch">升降调<output id="pitch-value"></output></label><input id="pitch" type="range" min="-12" max="12" value="0"><label class="effect-label" for="reverb">混响空间</label><select id="reverb"><option value="off">关闭</option><option value="room">小房间</option><option value="hall">大厅</option></select><label class="effect-label" for="wet">混响强度<output id="wet-value"></output></label><input id="wet" type="range" min="0" max="70" value="25"></div></section>
     </div>
+    <section id="playback-latency" class="card latency" hidden>
+      <div class="section-heading"><h2>本机接收延迟</h2><label id="latency-preference"><input id="low-latency" type="checkbox">低延迟</label></div>
+      <p id="latency-mode-note" class="muted"></p>
+      <p id="latency-empty" class="muted">等待接收音源。</p>
+      <table id="latency-table" hidden><thead><tr><th scope="col">音源</th><th scope="col">接收缓冲</th><th scope="col">到 NAS 往返</th></tr></thead><tbody id="latency-rows"></tbody></table>
+      <p class="muted">这里只测接收链路。手机采集、升降调和蓝牙输出的耗时需另外考虑。</p>
+    </section>
   </div>
 </main>
 <dialog id="share" class="card"><div class="section-heading"><h2>连接设备</h2><form method="dialog"><button class="ghost" aria-label="关闭">关闭</button></form></div><p class="muted">用同一局域网的设备扫码打开，再输入配对码。</p><img id="qr" width="184" height="184" alt="本页地址二维码" hidden><input id="share-link" readonly aria-label="局域网访问地址"><button id="copy" class="primary" type="button">复制地址</button></dialog>`;
@@ -444,6 +490,18 @@ pitchInput.addEventListener('input', render);
 wetInput.addEventListener('input', render);
 document.querySelector('#reset')!.addEventListener('click', () => send({ type: 'effects', id: selectedSource, effects: original }));
 
+const lowLatencyInput = document.querySelector<HTMLInputElement>('#low-latency')!;
+lowLatencyInput.checked = lowLatency && supportsBufferTarget;
+document.querySelector<HTMLElement>('#latency-preference')!.hidden = !supportsBufferTarget;
+document.querySelector('#latency-mode-note')!.textContent = supportsBufferTarget
+  ? '低延迟模式请求较短缓冲，网络波动时可能出现断续。'
+  : '当前浏览器自动调节接收缓冲。';
+lowLatencyInput.addEventListener('change', () => {
+  lowLatency = lowLatencyInput.checked;
+  localStorage.setItem('audio-low-latency', String(lowLatency));
+  for (const { track, latency } of playing.values()) latency.applyPreference(track, lowLatency);
+});
+
 const share = document.querySelector<HTMLDialogElement>('#share')!;
 const link = document.querySelector<HTMLInputElement>('#share-link')!;
 link.value = shareUrl;
@@ -480,3 +538,4 @@ function tick() {
 }
 requestAnimationFrame(tick);
 render();
+window.setTimeout(sampleLatency, 1000);

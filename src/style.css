@@ -66,6 +66,13 @@ input[type=checkbox] { width: 17px; height: 17px; flex: 0 0 auto; }
 input[type=range], input[type=checkbox] { accent-color: var(--accent); }
 input[type=range] { width: 100%; margin-inline: 0; }
 .route output { font-size: .82rem; color: var(--muted); text-align: right; }
+.latency { margin-top: 16px; }
+.latency .section-heading label { display: flex; align-items: center; gap: 6px; font-size: .9rem; }
+.latency p { margin-top: 8px; }
+.latency table { border-collapse: collapse; width: 100%; margin-top: 10px; font-size: .88rem; font-variant-numeric: tabular-nums; }
+.latency th, .latency td { padding: 8px 0; text-align: left; border-bottom: 1px solid var(--border); }
+.latency th:first-child { overflow-wrap: anywhere; }
+.latency td, .latency th:not(:first-child) { text-align: right; white-space: nowrap; padding-left: 12px; }
 .effect-label { display: flex; justify-content: space-between; margin: 18px 0 8px; }
 .effect-label output { font-size: .86rem; color: var(--accent); }
 meter { width: 100%; max-width: 250px; height: 8px; }
