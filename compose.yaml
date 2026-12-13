@@ -1,0 +1,38 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      PAIR_CODE: ${PAIR_CODE:?set PAIR_CODE in .env}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?set LIVEKIT_API_KEY in .env}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?set LIVEKIT_API_SECRET in .env}
+    depends_on:
+      - livekit
+
+  livekit:
+    image: livekit/livekit-server:v1.14.0
+    restart: unless-stopped
+    command: ["--config", "/etc/livekit.yaml", "--node-ip", "${NAS_IP:?set NAS_IP in .env}"]
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:?set LIVEKIT_API_KEY in .env}: ${LIVEKIT_API_SECRET:?set LIVEKIT_API_SECRET in .env}"
+    volumes:
+      - ./deploy/livekit.yaml:/etc/livekit.yaml:ro
+    ports:
+      - "${NAS_IP}:7882:7882/udp"
+      - "${NAS_IP}:7881:7881/tcp"
+
+  caddy:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    environment:
+      AUDIO_HOST: ${AUDIO_HOST:?set AUDIO_HOST in .env}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    ports:
+      - "${NAS_IP}:${HTTPS_PORT:-8443}:8443/tcp"
+    depends_on:
+      - app
+
+volumes:
+  caddy_data:
