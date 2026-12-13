@@ -60,6 +60,8 @@ input:not([type=range], [type=checkbox]), select { width: 100%; background: #121
 .route { display: grid; grid-template-columns: minmax(90px, 1fr) minmax(70px, 1fr) 40px; align-items: center; gap: 10px; padding-block: 10px; border-bottom: 1px solid var(--border); }
 .route:last-child { border-bottom: 0; }
 .route-name { display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.route-name small { display: block; }
+.feedback-hint { margin: -5px 0 16px; }
 input[type=checkbox] { width: 17px; height: 17px; flex: 0 0 auto; }
 input[type=range], input[type=checkbox] { accent-color: var(--accent); }
 input[type=range] { width: 100%; margin-inline: 0; }

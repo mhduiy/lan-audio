@@ -1,7 +1,7 @@
-import { AccessToken } from 'livekit-server-sdk';
+import { AccessToken, TrackSource } from 'livekit-server-sdk';
 import type { ServerWebSocket } from 'bun';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { bounded, normalizeEffects, original, type Device, type Routes } from './model';
+import { bounded, createsFeedbackLoop, normalizeEffects, original, type Device, type Routes } from './model';
 
 function required(name: string) {
   const value = process.env[name];
@@ -23,10 +23,13 @@ const assets: Record<string, string> = {
 
 type Client = { socket?: ServerWebSocket<Client>; device: Device; key: string; expiry?: Timer };
 
+function snapshot() {
+  return { devices: [...devices.values()].filter(client => client.socket).map(client => client.device), routes };
+}
+
 function broadcast() {
-  const active = [...devices.values()].filter(client => client.socket);
-  const payload = JSON.stringify({ devices: active.map(client => client.device), routes });
-  for (const client of active) client.socket?.send(payload);
+  const payload = JSON.stringify(snapshot());
+  for (const client of devices.values()) client.socket?.send(payload);
 }
 
 function expire(client: Client) {
@@ -43,7 +46,8 @@ function token(client: Client) {
   const access = new AccessToken(apiKey, apiSecret, {
     identity: client.device.id, name: client.device.name, ttl: '15m',
   });
-  access.addGrant({ room, roomJoin: true, canPublish: true, canSubscribe: true, canPublishData: false });
+  access.addGrant({ room, roomJoin: true, canPublish: true, canPublishSources: [TrackSource.MICROPHONE],
+    canSubscribe: true, canPublishData: false });
   return access.toJwt();
 }
 
@@ -135,6 +139,10 @@ const server = Bun.serve<Client>({
         const source = devices.get(String(data.source));
         const output = devices.get(String(data.output));
         if (!source?.socket || !output?.socket || source === output) return;
+        if (data.volume !== null && createsFeedbackLoop(routes, source.device.id, output.device.id)) {
+          socket.send(JSON.stringify({ error: '这条路由会把声音送回原处。请先断开回传路径。', snapshot: snapshot() }));
+          return;
+        }
         const inputs = routes[output.device.id] ??= Object.create(null);
         if (data.volume === null) delete inputs[source.device.id];
         else inputs[source.device.id] = bounded(data.volume, 0, 100, 80);

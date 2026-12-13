@@ -1,7 +1,7 @@
 import { Room, RoomEvent, Track, type RemoteAudioTrack } from 'livekit-client';
 import QRCode from 'qrcode';
 import { MicEffects } from './effects';
-import { original, type Effects, type Session, type Snapshot } from './model';
+import { createsFeedbackLoop, original, type ControlMessage, type Effects, type Session, type Snapshot } from './model';
 
 const app = document.querySelector<HTMLDivElement>('#app')!;
 const audio = document.createElement('div');
@@ -90,7 +90,14 @@ async function connect() {
     };
     socket.onmessage = event => {
       if (ws !== socket) return;
-      state = JSON.parse(event.data) as Snapshot;
+      const message = JSON.parse(event.data) as ControlMessage;
+      if ('error' in message) {
+        error = message.error;
+        state = message.snapshot;
+        delete document.querySelector<HTMLElement>('#routes')!.dataset.markup;
+      } else {
+        state = message;
+      }
       const mine = state.devices.find(device => device.id === session?.id);
       if (mine) {
         effects = mine.effects;
@@ -211,13 +218,14 @@ function syncPlayback() {
 async function toggleOutput() {
   if (outputBusy) return;
   error = '';
-  if (output && !needsPlayback) {
+  if (output) {
     output = false;
     for (const { track, element } of playing.values()) {
       track.detach(element);
       element.remove();
     }
     playing.clear();
+    needsPlayback = false;
   } else {
     outputBusy = true;
     output = true;
@@ -237,8 +245,8 @@ async function toggleOutput() {
 }
 
 room.on(RoomEvent.TrackPublished, syncPlayback);
-room.on(RoomEvent.Reconnected, () => { announce(); syncPlayback(); render(); });
-room.on(RoomEvent.Reconnecting, () => render());
+room.on(RoomEvent.ConnectionStateChanged, () => render());
+room.on(RoomEvent.Reconnected, () => { announce(); syncPlayback(); });
 room.on(RoomEvent.Disconnected, () => {
   if (ws) {
     const socket = ws;
@@ -284,12 +292,15 @@ function render() {
   if (!session) return;
 
   const micButton = document.querySelector<HTMLButtonElement>('#mic')!;
-  micButton.disabled = !ready || micBusy;
+  micButton.disabled = micBusy || (!mic && !ready);
   micButton.textContent = micBusy ? '处理中…' : mic ? '停止麦克风' : '开启麦克风';
   micButton.classList.toggle('active', Boolean(mic));
   const outputButton = document.querySelector<HTMLButtonElement>('#output')!;
-  outputButton.disabled = !ready || outputBusy;
-  outputButton.textContent = output ? needsPlayback ? '开启播放' : '停止播放' : '在此播放';
+  outputButton.disabled = outputBusy || (!output && !ready);
+  outputButton.textContent = output ? '停止播放' : '在此播放';
+  const resumeButton = document.querySelector<HTMLButtonElement>('#resume-playback')!;
+  resumeButton.hidden = !output || !needsPlayback;
+  resumeButton.disabled = !ready;
   outputButton.classList.toggle('active', output && !needsPlayback);
   const destinations = state.devices.filter(device => device.output && session && Object.hasOwn(state.routes[device.id] ?? {}, session.id));
   document.querySelector('#mic-caption')!.textContent = mic
@@ -313,7 +324,8 @@ function render() {
   setMarkup('#routes', selectedOutput && eligible.length ? eligible.map(device => {
     const level = inputRoutes[device.id];
     const enabled = level !== undefined;
-    return `<div class="route"><label class="route-name"><input type="checkbox" data-source="${device.id}" ${enabled ? 'checked' : ''} ${ready ? '' : 'disabled'}><span>${escape(device.name)}</span></label><input type="range" min="0" max="100" value="${level ?? 80}" data-level="${device.id}" aria-label="${escape(device.name)}音量" ${enabled && ready ? '' : 'disabled'}><output>${enabled ? `${level}%` : '—'}</output></div>`;
+    const blocked = !enabled && createsFeedbackLoop(state.routes, device.id, selectedOutput);
+    return `<div class="route"><label class="route-name"><input type="checkbox" data-source="${device.id}" ${enabled ? 'checked' : ''} ${ready && !blocked ? '' : 'disabled'}><span>${escape(device.name)}${blocked ? '<small class="muted">会形成回传，已阻止</small>' : ''}</span></label><input type="range" min="0" max="100" value="${level ?? 80}" data-level="${device.id}" aria-label="${escape(device.name)}音量" ${enabled && ready ? '' : 'disabled'}><output>${enabled ? `${level}%` : '—'}</output></div>`;
   }).join('') : `<p class="muted">${selectedOutput ? '等待其他设备开启麦克风。' : '选择一个播放设备，分配它要听的音源。'}</p>`);
 
   setMarkup('#sources', sources.map(device => `<button type="button" class="chip ${device.id === selectedSource ? 'chosen' : ''}" data-effect-source="${device.id}" aria-pressed="${device.id === selectedSource}">${escape(device.name)}</button>`).join('') || '<p class="muted">开启麦克风后即可调节音效。</p>');
@@ -355,8 +367,9 @@ app.innerHTML = `
     <section class="intro"><div><h1>音频控制台</h1><p class="muted">选好音源和播放设备，即可开始传输。</p></div><label class="device-label">本机名称<input id="device-name" maxlength="40"></label></section>
     <section class="actions" aria-label="本机收发">
       <article class="card action"><div class="action-heading"><span class="symbol" aria-hidden="true">◉</span><h2>麦克风</h2></div><p id="mic-caption" class="muted"></p><meter id="meter" aria-label="麦克风电平" min="0" max="1" value="0"></meter><button id="mic" class="primary" type="button"></button></article>
-      <article class="card action"><div class="action-heading"><span class="symbol playback" aria-hidden="true">▶</span><h2>播放</h2></div><p id="output-caption" class="muted"></p><button id="output" class="secondary" type="button"></button></article>
+      <article class="card action"><div class="action-heading"><span class="symbol playback" aria-hidden="true">▶</span><h2>播放</h2></div><p id="output-caption" class="muted"></p><button id="output" class="secondary" type="button"></button><button id="resume-playback" class="ghost" type="button" hidden>恢复出声</button></article>
     </section>
+    <p class="muted feedback-hint">设备靠近时请用耳机，或将扬声器远离麦克风，避免外放声被再次收录。</p>
     <div class="workspace">
       <section class="card"><div class="section-heading"><h2>音频路由</h2><span id="device-count" class="muted"></span></div><h3>播放设备</h3><div id="outputs" class="chips"></div><h3>接收的音源</h3><div id="routes"></div></section>
       <section class="card"><div class="section-heading"><h2>麦克风音效</h2><button id="reset" class="text-button" type="button">恢复原声</button></div><div id="sources" class="chips"></div><div id="effects" hidden><label class="effect-label" for="pitch">升降调<output id="pitch-value"></output></label><input id="pitch" type="range" min="-12" max="12" value="0"><label class="effect-label" for="reverb">混响空间</label><select id="reverb"><option value="off">关闭</option><option value="room">小房间</option><option value="hall">大厅</option></select><label class="effect-label" for="wet">混响强度<output id="wet-value"></output></label><input id="wet" type="range" min="0" max="70" value="25"></div></section>
@@ -395,6 +408,15 @@ document.querySelector('#sources')!.addEventListener('click', event => {
   const button = (event.target as Element).closest<HTMLButtonElement>('[data-effect-source]');
   if (button?.dataset.effectSource) selectedSource = button.dataset.effectSource;
   render();
+});
+document.querySelector('#resume-playback')!.addEventListener('click', async () => {
+  try {
+    await room.startAudio();
+    needsPlayback = !room.canPlaybackAudio;
+    status(needsPlayback ? '浏览器暂时无法播放，请再次点击恢复出声。' : '');
+  } catch {
+    status('浏览器暂时无法播放，请再次点击恢复出声。');
+  }
 });
 document.querySelector('#routes')!.addEventListener('change', event => {
   const input = event.target as HTMLInputElement;
