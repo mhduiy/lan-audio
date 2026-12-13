@@ -8,7 +8,7 @@ const app = document.querySelector<HTMLDivElement>('#app')!;
 const audio = document.createElement('div');
 audio.hidden = true;
 document.body.append(audio);
-const room = new Room({ webAudioMix: true });
+const room = new Room({ webAudioMix: true, stopLocalTrackOnUnpublish: false });
 const playing = new Map<string, {
   track: RemoteAudioTrack; element: HTMLMediaElement; sourceId: string; latency: PlaybackLatency;
 }>();
@@ -26,6 +26,9 @@ let reconnectTimer: number;
 let retryDelay = 500;
 let controlReady = false;
 let micBusy = false;
+let sending = false;
+let monitoring = false;
+let monitorVolume = 25;
 let outputBusy = false;
 let output = false;
 let stream: MediaStream | undefined;
@@ -50,7 +53,7 @@ function send(data: Record<string, unknown>) {
 }
 
 function announce() {
-  send({ type: 'state', name, source: Boolean(mic), output });
+  send({ type: 'state', name, source: sending, output });
 }
 
 function status(message: string) {
@@ -71,7 +74,7 @@ async function connect() {
     if (!response.ok) throw new Error((await response.json()).error ?? '无法加入');
     const next: Session = await response.json();
     if (session && session.id !== next.id) {
-      await stopMic();
+      await stopSending();
       await room.disconnect();
     }
     session = next;
@@ -145,60 +148,86 @@ function applyEffects() {
   });
 }
 
-async function stopMic() {
+async function releaseMic() {
   const graph = mic;
   const capture = stream;
   mic = undefined;
   stream = undefined;
   effectKey = '';
   capture?.getTracks().forEach(track => track.stop());
-  if (graph) {
-    const track = graph.destination.stream.getAudioTracks()[0];
-    try { await room.localParticipant.unpublishTrack(track, false); }
-    finally { await graph.close(); }
+  await graph?.close();
+}
+
+async function stopSending() {
+  if (!sending) return;
+  sending = false;
+  const track = mic?.destination.stream.getAudioTracks()[0];
+  try {
+    if (track) await room.localParticipant.unpublishTrack(track, false);
+  } finally {
+    if (!monitoring) await releaseMic();
   }
 }
 
-async function toggleMic() {
+async function openMic() {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error('请通过受信任的 HTTPS 地址打开网页');
+  const context = new AudioContext({ latencyHint: 'interactive' });
+  try {
+    const capture = navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, channelCount: 1 } });
+    const [ready, result] = await Promise.allSettled([context.resume(), capture]);
+    if (result.status === 'rejected') throw result.reason;
+    stream = result.value;
+    if (ready.status === 'rejected') throw ready.reason;
+    const graph = new MicEffects(context, stream);
+    const track = stream.getAudioTracks()[0];
+    track.onmute = () => { if (mic === graph) status('麦克风暂时中断，可关闭后重新开启。'); };
+    track.onunmute = () => { if (mic === graph) status(''); };
+    track.onended = () => {
+      if (mic !== graph) return;
+      monitoring = false;
+      graph.setMonitor(false, 0);
+      const cleanup = sending ? stopSending() : releaseMic();
+      void cleanup.catch(() => {}).finally(() => { announce(); status('麦克风已断开，请重新开启。'); });
+    };
+    mic = graph;
+    return graph;
+  } catch (cause) {
+    await releaseMic();
+    if (context.state !== 'closed') await context.close().catch(() => {});
+    throw cause;
+  }
+}
+
+async function toggleMic(localMonitor = false) {
   if (micBusy) return;
   micBusy = true;
   error = '';
   render();
-  let context: AudioContext | undefined;
   try {
-    if (mic) {
-      await stopMic();
+    if (localMonitor && monitoring) {
+      monitoring = false;
+      mic?.setMonitor(false, 0);
+      if (!sending) await releaseMic();
+    } else if (!localMonitor && sending) {
+      await stopSending();
     } else {
-      if (!navigator.mediaDevices?.getUserMedia) throw new Error('请通过受信任的 HTTPS 地址打开网页');
-      context = new AudioContext({ latencyHint: 'interactive' });
-      const resume = context.resume();
-      const capture = navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, channelCount: 1 }, video: false,
-      });
-      const [ready, result] = await Promise.allSettled([resume, capture]);
-      if (result.status === 'rejected') throw result.reason;
-      stream = result.value;
-      if (ready.status === 'rejected') throw ready.reason;
-      const track = stream.getAudioTracks()[0];
-      const graph = new MicEffects(context, stream);
-      const interrupted = () => {
-        if (mic === graph) status('麦克风暂时中断，挂起后可重新开启。');
-      };
-      track.onmute = interrupted;
-      track.onunmute = () => { if (mic === graph) status(''); };
-      track.onended = () => {
-        if (mic !== graph) return;
-        void stopMic().catch(() => {}).finally(() => { announce(); status('麦克风已断开，请重新开启。'); });
-      };
-      mic = graph;
-      applyEffects();
-      await room.localParticipant.publishTrack(graph.destination.stream.getAudioTracks()[0], {
-        source: Track.Source.Microphone, dtx: false,
-      });
+      const graph = mic ?? await openMic();
+      if (localMonitor) {
+        await graph.context.resume();
+        if (graph !== mic) return;
+        graph.setMonitor(true, monitorVolume / 100);
+        monitoring = true;
+      } else {
+        applyEffects();
+        await room.localParticipant.publishTrack(graph.destination.stream.getAudioTracks()[0], {
+          source: Track.Source.Microphone, dtx: false,
+        });
+        if (graph === mic && room.state === 'connected') sending = true;
+        else throw new Error('连接已中断，请重新开启发送。');
+      }
     }
   } catch (cause) {
-    await stopMic().catch(() => {});
-    if (context && context.state !== 'closed') await context.close().catch(() => {});
+    if (!monitoring && !sending) await releaseMic().catch(() => {});
     error = cause instanceof DOMException && cause.name === 'NotAllowedError'
       ? '麦克风权限未开启，请在浏览器设置中允许后重试。'
       : cause instanceof Error ? cause.message : '无法启动麦克风';
@@ -288,7 +317,7 @@ room.on(RoomEvent.Disconnected, () => {
     controlReady = false;
     socket.close();
   }
-  void stopMic().catch(() => {}).finally(reconnect);
+  void stopSending().catch(() => {}).finally(reconnect);
 });
 room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
   const value = session && state.routes[session.id]?.[participant.identity];
@@ -325,14 +354,19 @@ function render() {
   const gate = document.querySelector<HTMLFormElement>('#join')!;
   gate.hidden = Boolean(session);
   gate.querySelector<HTMLButtonElement>('button')!.disabled = joining;
+  const monitorButton = document.querySelector<HTMLButtonElement>('#monitor')!;
+  monitorButton.disabled = micBusy;
+  monitorButton.textContent = monitoring ? '停止耳返' : '开启耳返';
+  monitorButton.classList.toggle('active', monitoring);
+  document.querySelector<HTMLElement>('#monitor-volume')!.hidden = !monitoring;
   const panel = document.querySelector<HTMLElement>('#console')!;
   panel.hidden = !session;
   if (!session) return;
 
   const micButton = document.querySelector<HTMLButtonElement>('#mic')!;
-  micButton.disabled = micBusy || (!mic && !ready);
-  micButton.textContent = micBusy ? '处理中…' : mic ? '停止麦克风' : '开启麦克风';
-  micButton.classList.toggle('active', Boolean(mic));
+  micButton.disabled = micBusy || (!sending && !ready);
+  micButton.textContent = micBusy ? '处理中…' : sending ? '停止麦克风' : '开启麦克风';
+  micButton.classList.toggle('active', sending);
   const outputButton = document.querySelector<HTMLButtonElement>('#output')!;
   outputButton.disabled = outputBusy || (!output && !ready);
   outputButton.textContent = output ? '停止播放' : '在此播放';
@@ -341,7 +375,7 @@ function render() {
   resumeButton.disabled = !ready;
   outputButton.classList.toggle('active', output && !needsPlayback);
   const destinations = state.devices.filter(device => device.output && session && Object.hasOwn(state.routes[device.id] ?? {}, session.id));
-  document.querySelector('#mic-caption')!.textContent = mic
+  document.querySelector('#mic-caption')!.textContent = sending
     ? destinations.length ? `发送至 ${destinations.map(device => device.name).join('、')}` : '麦克风已开 · 等待分配输出'
     : '将本机麦克风作为音源';
   document.querySelector('#output-caption')!.textContent = output ? '通过本机默认设备播放' : '播放其他设备传来的声音';
@@ -421,6 +455,11 @@ app.innerHTML = `
       <p class="muted">这里只测接收链路。手机采集、升降调和蓝牙输出的耗时需另外考虑。</p>
     </section>
   </div>
+  <section id="local-monitor" class="card latency" aria-labelledby="monitor-title">
+    <div class="section-heading"><h2 id="monitor-title">本机耳返</h2><button id="monitor" class="primary" type="button">开启耳返</button></div>
+    <p class="muted">直接听本机麦克风的原声。请先戴上耳机，避免外放啸叫。</p>
+    <div id="monitor-volume" hidden><label class="effect-label" for="monitor-level">耳返音量<output id="monitor-value" for="monitor-level">25%</output></label><input id="monitor-level" type="range" min="0" max="100" value="25"></div>
+  </section>
 </main>
 <dialog id="share" class="card"><div class="section-heading"><h2>连接设备</h2><form method="dialog"><button class="ghost" aria-label="关闭">关闭</button></form></div><p class="muted">用同一局域网的设备扫码打开，再输入配对码。</p><img id="qr" width="184" height="184" alt="本页地址二维码" hidden><input id="share-link" readonly aria-label="局域网访问地址"><button id="copy" class="primary" type="button">复制地址</button></dialog>`;
 
@@ -437,6 +476,12 @@ joinForm.addEventListener('submit', event => {
 });
 
 document.querySelector('#mic')!.addEventListener('click', () => void toggleMic());
+document.querySelector('#monitor')!.addEventListener('click', () => void toggleMic(true));
+document.querySelector('#monitor-level')!.addEventListener('input', event => {
+  monitorVolume = Number((event.target as HTMLInputElement).value);
+  document.querySelector('#monitor-value')!.textContent = `${monitorVolume}%`;
+  if (monitoring) mic?.setMonitor(true, monitorVolume / 100);
+});
 document.querySelector('#output')!.addEventListener('click', () => void toggleOutput());
 document.querySelector('#device-name')!.addEventListener('change', event => {
   name = (event.target as HTMLInputElement).value.trim() || name;

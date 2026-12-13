@@ -5,6 +5,8 @@ export class MicEffects {
   readonly destination: MediaStreamAudioDestinationNode;
   readonly analyser: AnalyserNode;
   private readonly input: MediaStreamAudioSourceNode;
+  private readonly monitor: GainNode;
+  private monitorEnabled = false;
   private readonly dryPitch: GainNode;
   private readonly shiftedPitch: GainNode;
   private readonly dryReverb: GainNode;
@@ -16,6 +18,9 @@ export class MicEffects {
 
   constructor(readonly context: AudioContext, stream: MediaStream) {
     this.input = context.createMediaStreamSource(stream);
+    this.monitor = context.createGain();
+    this.monitor.gain.value = 0;
+    this.input.connect(this.monitor);
     this.destination = context.createMediaStreamDestination();
     this.destination.channelCount = 1;
     this.analyser = context.createAnalyser();
@@ -35,6 +40,15 @@ export class MicEffects {
     pitchBus.connect(this.dryReverb).connect(output);
     pitchBus.connect(this.convolver).connect(this.wetReverb).connect(output);
     output.connect(this.destination);
+  }
+
+  setMonitor(enabled: boolean, volume: number) {
+    if (enabled !== this.monitorEnabled) {
+      if (enabled) this.monitor.connect(this.context.destination);
+      else this.monitor.disconnect();
+      this.monitorEnabled = enabled;
+    }
+    this.monitor.gain.setTargetAtTime(enabled ? volume : 0, this.context.currentTime, 0.008);
   }
 
   async apply({ pitch, reverb, wet }: Effects) {
